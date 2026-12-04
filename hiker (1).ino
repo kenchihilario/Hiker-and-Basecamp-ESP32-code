@@ -45,6 +45,7 @@ unsigned long lastGpsMs = 0;        // when the last valid fix arrived
 unsigned long lastTxMs = 0;         // time of the last LoRa uplink
 unsigned long lastBeat = 0;         // time of the last heartbeat line
 unsigned long txCount = 0;          // uplinks sent
+uint16_t uplinkSeq = 1;             // sequence number of the next uplink (1 to 65535, then 0). The dashboard uses it to spot duplicates
 unsigned long dlCount = 0;          // downlinks received for this hiker
 
 // ---------- radio health (same as the base) ----------
@@ -195,11 +196,14 @@ void handleGps(const String& line) {
                  "  batt " + getField(line, 6) + "%  q " + getField(line, 7) + "  " + names);
 }
 
-// Sends the newest fix to the base. The base wants:
-// U,node,lat,lon,accuracy_m,satellites,battery_pct,quality,flags,DIRECT   (9 commas)
-// which is the phone's line with "GPS" swapped for "U" and ",DIRECT" added at the end.
+// Sends the newest fix to the base. The base and the dashboard bridge want:
+// U,node,sequence,lat,lon,accuracy_m,satellites,battery_pct,flags,DIRECT   (9 commas)
+// It is built from the phone's line: a sequence number is added after the node, and the
+// phone's "quality" field (field 7) is left out because the dashboard format has no place for it.
 void sendUplink() {
-  String pkt = "U," + lastGps.substring(4) + ",DIRECT";
+  String pkt = "U," + getField(lastGps, 1) + "," + String((unsigned int)uplinkSeq) + "," +
+               getField(lastGps, 2) + "," + getField(lastGps, 3) + "," + getField(lastGps, 4) + "," +
+               getField(lastGps, 5) + "," + getField(lastGps, 6) + "," + getField(lastGps, 8) + ",DIRECT";
   digitalWrite(LED_PIN, HIGH);
   LoRa.beginPacket();
   LoRa.print(pkt);
@@ -207,6 +211,7 @@ void sendUplink() {
   LoRa.receive();            // go back to listening for downlinks
   digitalWrite(LED_PIN, LOW);
   txCount++;
+  uplinkSeq++;               // uint16_t wraps from 65535 to 0 by itself
   Serial.print("# uplink sent: ");
   Serial.println(pkt);
 }
