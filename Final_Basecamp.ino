@@ -262,7 +262,32 @@ void handleSerialInput() {
   }
 }
 
-// Checks if a LoRa packet arrived and prints it for the bridge
+// Index of the n-th comma in a line (n = 1 is the first comma). Returns -1 if there are fewer commas.
+int nthComma(const String& s, int n) {
+  int idx = -1;
+  for (int i = 0; i < n; i++) {
+    idx = s.indexOf(',', idx + 1);
+    if (idx < 0) return -1;
+  }
+  return idx;
+}
+
+// True if the text is a whole number like 85 or -92 (used to check the checkpoint numbers)
+bool isIntText(const String& s) {
+  if (s.length() == 0) return false;
+  unsigned i = (s[0] == '-') ? 1 : 0;
+  if (i >= s.length()) return false;
+  for (; i < s.length(); i++) if (s[i] < '0' || s[i] > '9') return false;
+  return true;
+}
+
+// Checks if a LoRa packet arrived and prints it for the bridge.
+// Two kinds of uplink are accepted:
+//   direct  (9 commas):   U,node,seq,lat,lon,acc,sats,batt,flags,DIRECT
+//   relayed (12 commas):  U,node,seq,lat,lon,acc,sats,batt,flags,CHECKPOINT_RELAY,checkpoint_id,checkpoint_rssi,hop_delay_ms
+// The line for the bridge always gets the base's own rssi and snr right after the path:
+//   U,...,flags,DIRECT,rssi,snr
+//   U,...,flags,CHECKPOINT_RELAY,rssi,snr,checkpoint_id,checkpoint_rssi,hop_delay_ms
 void handleRadio() {
   if (!radioOk) return;                      // radio is down, nothing to read
   int size = LoRa.parsePacket();
@@ -273,16 +298,32 @@ void handleRadio() {
   int rssi = LoRa.packetRssi();              // signal strength
   float snr = LoRa.packetSnr();              // signal quality vs noise
 
-  // a valid uplink starts with U, ends with DIRECT, has 9 commas and is readable text
-  bool ok = p.startsWith("U,") && p.endsWith(",DIRECT") &&
-            countChar(p, ',') == 9 && isPrintable(p);
-  if (ok) {
+  int commas = countChar(p, ',');
+  bool isU = p.startsWith("U,") && isPrintable(p);
+  bool direct = isU && commas == 9 && p.endsWith(",DIRECT");
+  bool relayed = isU && commas == 12 && getField(p, 9) == "CHECKPOINT_RELAY" &&
+                 getField(p, 10).length() > 0 && isIntText(getField(p, 11)) && isIntText(getField(p, 12));
+
+  if (direct) {
     // add rssi and snr at the end, because the bridge expects them from the base
     Serial.print(p);
     Serial.print(",");
     Serial.print(rssi);
     Serial.print(",");
     Serial.println(snr, 1);
+  } else if (relayed) {
+    // keep fields 0 to 9 (up to and including CHECKPOINT_RELAY), then rssi, snr, and the checkpoint fields
+    Serial.print(p.substring(0, nthComma(p, 10)));
+    Serial.print(",");
+    Serial.print(rssi);
+    Serial.print(",");
+    Serial.print(snr, 1);
+    Serial.print(",");
+    Serial.print(getField(p, 10));
+    Serial.print(",");
+    Serial.print(getField(p, 11));
+    Serial.print(",");
+    Serial.println(getField(p, 12));
   } else {
     // I print the length and rssi so I can see if junk is coming from a bad wire
     Serial.printf("# bad packet ignored (len=%d rssi=%d)\n", size, rssi);
