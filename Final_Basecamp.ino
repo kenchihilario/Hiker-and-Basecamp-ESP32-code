@@ -220,12 +220,29 @@ bool isPrintable(const String& s) {
   return true;
 }
 
+// True while the chip is hearing another LoRa signal (RegModemStat 0x18: bit 0 signal detected,
+// bit 1 signal synchronized, bit 2 receiving a packet). Only meaningful while the radio is in receive mode.
+bool channelBusy() {
+  return (readReg(0x18) & 0x07) != 0;
+}
+
+void handleRadio();   // defined further down, needed here so a waiting reply can still read incoming packets
+
 // Sends a D line from the PC out over the air to the hiker
 void sendDownlink(const String& line) {
   if (!radioOk) {                                    // radio failed its last health check: do not transmit
     Serial.println("# downlink NOT sent: radio not OK");
     return;
   }
+  // If another node is sending right now, wait a little (max 1 s) so the two packets do not collide.
+  // Incoming packets are still read while waiting. After 1 s the reply is sent anyway.
+  unsigned long waitStart = millis();
+  while (channelBusy() && millis() - waitStart < 1000) {
+    handleRadio();
+    delay(10);
+  }
+  delay(random(0, 100));     // small random wait, so base and checkpoint do not always start together
+
   LoRa.beginPacket();
   LoRa.print(line);
   LoRa.endPacket();          // transmit

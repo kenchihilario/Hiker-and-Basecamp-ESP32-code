@@ -27,6 +27,13 @@
 // listening, and it is also the number reported as relay_hop_delay_ms (it does not include the airtime).
 #define RELAY_DELAY_MS 250
 
+// A random extra wait of 0 to this many ms is added, so two nodes do not always transmit at the same moment.
+#define RELAY_JITTER_MS 150
+
+// If the radio hears another LoRa signal at the moment I want to transmit, I wait (up to this long) and try again.
+// After that I transmit anyway, so a packet is never held forever.
+#define BUSY_WAIT_MAX_MS 1500
+
 // If the same packet is heard again within this time, it is not repeated again.
 #define DUP_WINDOW_MS 5000
 
@@ -56,6 +63,7 @@ struct Pending {
   String line;            // the packet text as heard
   int rssi;               // signal strength when I heard it
   unsigned long rxAt;     // millis() when I heard it
+  unsigned long dueAt;    // millis() when it may be sent (rxAt + RELAY_DELAY_MS + random jitter)
 };
 Pending queueSlots[QUEUE_SIZE];
 
@@ -262,6 +270,13 @@ bool alreadySeen(const String& key) {
   return false;
 }
 
+// True while the chip is hearing another LoRa signal (RegModemStat 0x18: bit 0 signal detected,
+// bit 1 signal synchronized, bit 2 receiving a packet). Only meaningful while the radio is in receive mode,
+// which it is between packets because handleRadio() keeps calling parsePacket().
+bool channelBusy() {
+  return (readReg(0x18) & 0x07) != 0;
+}
+
 // Puts a packet in the waiting list
 void enqueue(const String& line, bool isUplink, int rssi) {
   for (int i = 0; i < QUEUE_SIZE; i++) {
@@ -271,6 +286,7 @@ void enqueue(const String& line, bool isUplink, int rssi) {
       queueSlots[i].line = line;
       queueSlots[i].rssi = rssi;
       queueSlots[i].rxAt = millis();
+      queueSlots[i].dueAt = millis() + RELAY_DELAY_MS + random(0, RELAY_JITTER_MS + 1);
       return;
     }
   }
@@ -281,7 +297,8 @@ void enqueue(const String& line, bool isUplink, int rssi) {
 void serviceQueue() {
   for (int i = 0; i < QUEUE_SIZE; i++) {
     if (!queueSlots[i].used) continue;
-    if (millis() - queueSlots[i].rxAt < RELAY_DELAY_MS) continue;
+    if ((long)(millis() - queueSlots[i].dueAt) < 0) continue;                         // not time yet
+    if (channelBusy() && millis() - queueSlots[i].dueAt < BUSY_WAIT_MAX_MS) continue; // someone else is sending, try again next loop
 
     Pending q = queueSlots[i];
     queueSlots[i].used = false;

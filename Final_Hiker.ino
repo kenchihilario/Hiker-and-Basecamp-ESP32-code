@@ -24,7 +24,8 @@ static_assert(TX_POWER <= 17, "TX_POWER above 17 dBm turns on the +20 dBm mode, 
 
 #define MAX_FAILS_BEFORE_REBOOT 12
 #define HEARTBEAT_MS 5000       // radio health check every 5 s. Set to 0 to turn it off.
-#define MIN_SEND_GAP_MS 2000    // never send uplinks closer than this. A newer fix replaces an older waiting one.
+#define MIN_SEND_GAP_MS 5000    // never send uplinks closer than this (a random 0-1 s is added each time). A newer fix replaces an older waiting one.
+#define BUSY_WAIT_MAX_MS 1500   // if another node is sending, wait up to this long, then send anyway
 
 BluetoothSerial SerialBT;
 
@@ -33,6 +34,9 @@ String btLine = "";          // collects characters from the phone until I get a
 String pendingFix = "";      // newest GPS line from the phone, waiting to be sent (the U line is built at send time)
 String lastNode = "";        // node id seen in the last GPS line from the phone
 unsigned long lastSend = 0;
+unsigned long nextGapMs = MIN_SEND_GAP_MS;   // gap before the next uplink (random extra added after each send)
+String lastDown = "";          // last downlink passed to the phone
+unsigned long lastDownAt = 0;  // when it was passed
 unsigned long lastBeat = 0;
 unsigned long restarts = 0;
 uint16_t uplinkSeq = 1;      // sequence number of the next uplink (1 to 65535, then 0). The dashboard uses it to spot duplicates
@@ -61,6 +65,12 @@ void writeReg(uint8_t reg, uint8_t val) {
   SPI.transfer(val);
   digitalWrite(LORA_SS, HIGH);
   SPI.endTransaction();
+}
+
+// True while the chip is hearing another LoRa signal (RegModemStat 0x18: signal detected / synchronized / receiving).
+// Only meaningful while the radio is in receive mode, which it is between packets.
+bool channelBusy() {
+  return (readReg(0x18) & 0x07) != 0;
 }
 
 // Reads the version register several times. Returns how many reads were 0x12 (the good value).
@@ -273,8 +283,10 @@ void handleSerialInput() {
 void handleUplink() {
   if (pendingFix.length() == 0) return;
   if (!radioOk) return;                                   // radio down, keep the fix and try later
-  if (millis() - lastSend < MIN_SEND_GAP_MS) return;
+  if (millis() - lastSend < nextGapMs) return;
+  if (channelBusy() && millis() - lastSend < nextGapMs + BUSY_WAIT_MAX_MS) return;   // someone else is sending, try again next loop
   lastSend = millis();
+  nextGapMs = MIN_SEND_GAP_MS + random(0, 1001);          // 0 to 1 s random extra, so two hikers drift apart
 
   // Dashboard format: U,node,sequence,lat,lon,accuracy_m,satellites,battery_pct,flags,DIRECT   (9 commas)
   // Phone fields: 1 node, 2 lat, 3 lon, 4 accuracy, 5 satellites, 6 battery, 7 quality (left out), 8 flags
@@ -303,6 +315,12 @@ void handleRadio() {
 
   bool ok = p.startsWith("D,") && countChar(p, ',') == 3 && getField(p, 3).length() > 0 && isPrintable(p);
   if (ok && (lastNode.length() == 0 || getField(p, 1) == lastNode)) {
+    if (p == lastDown && millis() - lastDownAt < 5000) {  // same reply heard twice (base + checkpoint)
+      Serial.println("# same downlink heard again, ignored: " + p);
+      return;
+    }
+    lastDown = p;
+    lastDownAt = millis();
     SerialBT.println(p);                                  // phone app gets the same D line
     Serial.printf("# downlink received (rssi=%d): %s\n", rssi, p.c_str());
   } else {
