@@ -1,7 +1,30 @@
+// SF10 PROFILE: about +3 dB range vs SF9. Uplink about 0.6 s on air. Report every 9 to 10 s.
+// All three nodes must use the same LORA_SF. Flash all three.
 #include <Arduino.h>          // basic Arduino stuff
 #include <SPI.h>              // SPI to talk to the radio chip
 #include <LoRa.h>             // LoRa library
+
+// ============================================================================
+// PHONE LINK: pick exactly ONE of the two lines below.
+//   PHONE_LINK_BT  = Design A. Phone talks over Bluetooth Classic (SPP), name "TrailHike".
+//                    The Serial Monitor is for debug lines and for answering the pairing y/n.
+//   PHONE_LINK_USB = Design B. Phone is plugged into the ESP32 USB port (USB OTG).
+//                    The phone talks over hardware Serial at 115200 8N1. Bluetooth is not started.
+//                    Every debug line on Serial starts with "# ", so the app ignores it.
+// ============================================================================
+#define PHONE_LINK_BT
+//#define PHONE_LINK_USB
+
+#if defined(PHONE_LINK_BT) && defined(PHONE_LINK_USB)
+#error "Pick only one: PHONE_LINK_BT or PHONE_LINK_USB"
+#endif
+#if !defined(PHONE_LINK_BT) && !defined(PHONE_LINK_USB)
+#error "Pick one: PHONE_LINK_BT or PHONE_LINK_USB"
+#endif
+
+#if defined(PHONE_LINK_BT)
 #include <BluetoothSerial.h>  // Bluetooth Classic (SPP) link to the phone
+#endif
 
 // RA-02 (SX1278) module. Same wires as the base camp.
 // The RA-02 is 3.3 V ONLY. Never power it from 5 V.
@@ -12,10 +35,11 @@
 #define LORA_RST  27
 #define LORA_DIO0 26
 #define LORA_FREQ 433E6  // must match the base camp. The SX1278 cannot do 915 MHz.
-#define TX_POWER  2      // BENCH TEST value (lowest the library allows). Use 14 for real range. Does not have to match the base
+#define LORA_SF   10      // spreading factor. MUST be the same on hiker, base and checkpoint. 9 = tested. 10 = about +3 dB range, about 2x airtime.
+#define TX_POWER  17     // 17 dBm = highest normal PA_BOOST level (above 17 turns on the +20 dBm mode). Does not have to match the other nodes
 #define LED_PIN   2      // onboard LED, blinks fast while the radio is down
 
-#define BT_NAME "TrailHike"   // the phone app pairs with this name
+#define BT_NAME "TrailHike"   // the phone app pairs with this name (Design A only)
 
 static_assert(TX_POWER <= 17, "TX_POWER above 17 dBm turns on the +20 dBm mode, keep it at 17 or lower");
 
@@ -24,13 +48,20 @@ static_assert(TX_POWER <= 17, "TX_POWER above 17 dBm turns on the +20 dBm mode, 
 
 #define MAX_FAILS_BEFORE_REBOOT 12
 #define HEARTBEAT_MS 5000       // radio health check every 5 s. Set to 0 to turn it off.
-#define MIN_SEND_GAP_MS 5000    // never send uplinks closer than this (a random 0-1 s is added each time). A newer fix replaces an older waiting one.
+#define MIN_SEND_GAP_MS 9000    // never send uplinks closer than this (a random 0-1 s is added each time). A newer fix replaces an older waiting one.
+#define SEND_JITTER_MS 1000     // random extra 0..this many ms added to the gap, so two hikers drift apart
+#define SAME_REPLY_WINDOW_MS 5000   // the same reply heard twice within this time (base + checkpoint) is passed to the phone only once
 #define BUSY_WAIT_MAX_MS 1500   // if another node is sending, wait up to this long, then send anyway
 
+#if defined(PHONE_LINK_BT)
 BluetoothSerial SerialBT;
+#define PHONE SerialBT        // the stream the phone is on
+#else
+#define PHONE Serial          // Design B: the phone is on the USB port
+#endif
 
 String serialLine = "";      // line typed in the Serial Monitor (used for y/n pairing answer)
-String btLine = "";          // collects characters from the phone until I get a full line
+String phoneLine = "";       // collects characters from the phone until I get a full line
 String pendingFix = "";      // newest GPS line from the phone, waiting to be sent (the U line is built at send time)
 String lastNode = "";        // node id seen in the last GPS line from the phone
 unsigned long lastSend = 0;
@@ -43,7 +74,7 @@ uint16_t uplinkSeq = 1;      // sequence number of the next uplink (1 to 65535, 
 bool radioOk = false;
 int failStreak = 0;
 
-// Bluetooth pairing (SSP numeric comparison)
+// Bluetooth pairing (SSP numeric comparison), Design A only
 bool pairingWait = false;    // true while waiting for y/n in the Serial Monitor
 
 // ---------- radio health ----------
@@ -130,7 +161,7 @@ String checkSettings() {
              (unsigned long)frf, (unsigned long)wantFrf);
     return String(msg);
   }
-  if ((mc2 >> 4) != 9) return "spreading factor is not 9";
+  if ((mc2 >> 4) != LORA_SF) return "spreading factor is not " + String(LORA_SF);
   if ((mc1 >> 4) != 7) return "bandwidth is not 125 kHz";
   if (((mc1 >> 1) & 7) != 1) return "coding rate is not 4/5";
   if (!(mc2 & 0x04)) return "CRC is not enabled";
@@ -162,7 +193,7 @@ String startRadio() {
 
   // Same settings as the base camp. If one is different, they can't hear each other.
   LoRa.setTxPower(TX_POWER);
-  LoRa.setSpreadingFactor(9);
+  LoRa.setSpreadingFactor(LORA_SF);
   LoRa.setSignalBandwidth(125E3);
   LoRa.setCodingRate4(5);
   LoRa.enableCrc();
@@ -202,8 +233,9 @@ bool isPrintable(const String& s) {
   return true;
 }
 
-// ---------- Bluetooth (phone) ----------
+// ---------- phone link (Bluetooth or USB) ----------
 
+#if defined(PHONE_LINK_BT)
 // Called when the phone asks to pair: shows the 6-digit code, I answer y or n in the Serial Monitor
 void onConfirmRequest(uint32_t numVal) {
   Serial.printf("# PAIRING: does the phone show %06lu ? type y or n then Enter\n", (unsigned long)numVal);
@@ -213,6 +245,12 @@ void onConfirmRequest(uint32_t numVal) {
 void onAuthComplete(bool success) {
   pairingWait = false;
   Serial.println(success ? "# pairing OK" : "# pairing FAILED");
+}
+#endif   // PHONE_LINK_BT
+
+// Sends one line to the phone, on whichever link is in use
+void phoneSend(const String& line) {
+  PHONE.println(line);
 }
 
 // A GPS line from the phone becomes an uplink:
@@ -224,7 +262,7 @@ void processPhoneLine(String line) {
   if (line.length() == 0) return;
 
   if (line == "PING") {                       // simple link test from the app
-    SerialBT.println("PONG");
+    phoneSend("PONG");
     return;
   }
 
@@ -237,22 +275,24 @@ void processPhoneLine(String line) {
   }
 }
 
-void handleBluetooth() {
-  while (SerialBT.available()) {
-    char c = SerialBT.read();
+// Reads lines from the phone (Bluetooth in Design A, hardware Serial in Design B)
+void handlePhone() {
+  while (PHONE.available()) {
+    char c = PHONE.read();
     if (c == '\r') continue;
     if (c == '\n') {
-      processPhoneLine(btLine);
-      btLine = "";
-    } else if (btLine.length() < 120) {
-      btLine += c;
+      processPhoneLine(phoneLine);
+      phoneLine = "";
+    } else if (phoneLine.length() < 120) {
+      phoneLine += c;
     } else {
-      btLine = "";                            // too long, drop it
+      phoneLine = "";                         // too long, drop it
     }
   }
 }
 
-// Serial Monitor input: only used to answer the pairing question
+#if defined(PHONE_LINK_BT)
+// Serial Monitor input: only used to answer the pairing question (Design A)
 void handleSerialInput() {
   while (Serial.available()) {
     char c = Serial.read();
@@ -276,6 +316,7 @@ void handleSerialInput() {
     }
   }
 }
+#endif   // PHONE_LINK_BT
 
 // ---------- radio traffic ----------
 
@@ -286,7 +327,7 @@ void handleUplink() {
   if (millis() - lastSend < nextGapMs) return;
   if (channelBusy() && millis() - lastSend < nextGapMs + BUSY_WAIT_MAX_MS) return;   // someone else is sending, try again next loop
   lastSend = millis();
-  nextGapMs = MIN_SEND_GAP_MS + random(0, 1001);          // 0 to 1 s random extra, so two hikers drift apart
+  nextGapMs = MIN_SEND_GAP_MS + random(0, SEND_JITTER_MS + 1);   // random extra, so two hikers drift apart
 
   // Dashboard format: U,node,sequence,lat,lon,accuracy_m,satellites,battery_pct,flags,DIRECT   (9 commas)
   // Phone fields: 1 node, 2 lat, 3 lon, 4 accuracy, 5 satellites, 6 battery, 7 quality (left out), 8 flags
@@ -299,6 +340,7 @@ void handleUplink() {
   LoRa.endPacket();          // transmit
   LoRa.receive();            // back to listening for downlinks
   Serial.println("# uplink sent: " + pkt);
+  phoneSend("TX," + String((unsigned int)uplinkSeq));   // tells the phone this uplink is on the air: it starts the reply timer for this sequence
   uplinkSeq++;               // uint16_t wraps from 65535 to 0 by itself
   pendingFix = "";
 }
@@ -315,13 +357,13 @@ void handleRadio() {
 
   bool ok = p.startsWith("D,") && countChar(p, ',') == 3 && getField(p, 3).length() > 0 && isPrintable(p);
   if (ok && (lastNode.length() == 0 || getField(p, 1) == lastNode)) {
-    if (p == lastDown && millis() - lastDownAt < 5000) {  // same reply heard twice (base + checkpoint)
+    if (p == lastDown && millis() - lastDownAt < SAME_REPLY_WINDOW_MS) {  // same reply heard twice (base + checkpoint)
       Serial.println("# same downlink heard again, ignored: " + p);
       return;
     }
     lastDown = p;
     lastDownAt = millis();
-    SerialBT.println(p);                                  // phone app gets the same D line
+    phoneSend(p);                                         // phone app gets the same D line
     Serial.printf("# downlink received (rssi=%d): %s\n", rssi, p.c_str());
   } else {
     Serial.printf("# packet ignored (len=%d rssi=%d)\n", size, rssi);
@@ -401,7 +443,11 @@ void heartbeat() {
   }
 
   failStreak = 0;
+#if defined(PHONE_LINK_BT)
   Serial.printf("# hiker alive, radio OK, phone %s\n", SerialBT.hasClient() ? "connected" : "not connected");
+#else
+  Serial.println("# hiker alive, radio OK, phone link = USB");
+#endif
 }
 
 void setup() {
@@ -409,6 +455,7 @@ void setup() {
   pinMode(LED_PIN, OUTPUT);
   delay(1000);
 
+#if defined(PHONE_LINK_BT)
   // Bluetooth first, so the phone can pair even if the radio has a wiring problem
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
   SerialBT.enableSSP(true, true);       // core 3.x: can display and can confirm
@@ -422,6 +469,9 @@ void setup() {
   } else {
     Serial.println("# Bluetooth ready as " BT_NAME);
   }
+#else
+  Serial.println("# Phone link: USB (Design B), hardware Serial 115200 8N1. Bluetooth is off.");
+#endif
 
   String bad = "";
   for (int attempt = 1; attempt <= 3; attempt++) {
@@ -434,14 +484,16 @@ void setup() {
     Serial.println("# RADIO NOT READY: " + bad);
     Serial.println("# continuing without radio, will keep retrying. Check wiring and 3V3.");
   } else {
-    Serial.println("# INIT OK (version 0x12, 433 MHz, SF9, 125 kHz, CR 4/5, CRC on)");
+    Serial.printf("# INIT OK (version 0x12, 433 MHz, SF%d, 125 kHz, CR 4/5, CRC on)\n", LORA_SF);
     Serial.println("# HIKER ready");
   }
 }
 
 void loop() {
-  handleBluetooth();     // 1) any GPS line from the phone?
+  handlePhone();         // 1) any GPS line from the phone (Bluetooth or USB)?
+#if defined(PHONE_LINK_BT)
   handleSerialInput();   // 2) answer to the pairing question?
+#endif
   handleUplink();        // 3) send the newest fix over LoRa (rate limited)
   handleRadio();         // 4) any downlink from the base?
   heartbeat();           // 5) check the chip

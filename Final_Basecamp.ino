@@ -1,3 +1,5 @@
+// SF10 PROFILE: about +3 dB range vs SF9. Uplink about 0.6 s on air. Report every 9 to 10 s.
+// All three nodes must use the same LORA_SF. Flash all three.
 #include <Arduino.h>   // basic Arduino stuff
 #include <SPI.h>       // SPI to talk to the radio chip
 #include <LoRa.h>      // LoRa library
@@ -12,7 +14,8 @@
 #define LORA_DIO0 26
 // The SX1278 only works in the low bands (RA-02: 410-525 MHz). 915 MHz will NOT work on this chip.
 #define LORA_FREQ 433E6  // must match the hiker
-#define TX_POWER  2      // BENCH TEST value (lowest the library allows). Use 14 for real range. Does not have to match the hiker
+#define LORA_SF   10      // spreading factor. MUST be the same on hiker, base and checkpoint. 9 = tested. 10 = about +3 dB range, about 2x airtime.
+#define TX_POWER  17     // 17 dBm = highest normal PA_BOOST level (above 17 turns on the +20 dBm mode). Does not have to match the other nodes
 #define LED_PIN   2      // onboard LED, blinks on init failure
 
 // Safety guard: the LoRa library switches to the +20 dBm high-power mode above 17 dBm.
@@ -26,6 +29,7 @@ static_assert(TX_POWER <= 17, "TX_POWER above 17 dBm turns on the +20 dBm mode, 
 // If the radio keeps failing to restart (bad wire, power dips), reboot the whole ESP32 after this many tries in a row
 #define MAX_FAILS_BEFORE_REBOOT 12
 
+#define DOWNLINK_BUSY_WAIT_MS 1500   // before sending a reply, wait up to this long if another node is on the air
 #define HEARTBEAT_MS 5000   // print a "still alive" line every 5 s. Set to 0 to turn it off.
 
 String serialLine = "";     // collects characters from the PC until I get a full line
@@ -133,7 +137,7 @@ String checkSettings() {
              (unsigned long)frf, (unsigned long)wantFrf);
     return String(msg);
   }
-  if ((mc2 >> 4) != 9) return "spreading factor is not 9";
+  if ((mc2 >> 4) != LORA_SF) return "spreading factor is not " + String(LORA_SF);
   if ((mc1 >> 4) != 7) return "bandwidth is not 125 kHz";
   if (((mc1 >> 1) & 7) != 1) return "coding rate is not 4/5";
   if (!(mc2 & 0x04)) return "CRC is not enabled";
@@ -175,7 +179,7 @@ String startRadio() {
   // Same settings as the hiker. If one is different, they can't hear each other.
   // The RA-02 transmits through the PA_BOOST pin, which is what LoRa.setTxPower() uses by default (2-17 dBm).
   LoRa.setTxPower(TX_POWER);
-  LoRa.setSpreadingFactor(9);
+  LoRa.setSpreadingFactor(LORA_SF);
   LoRa.setSignalBandwidth(125E3);
   LoRa.setCodingRate4(5);
   LoRa.enableCrc();
@@ -234,10 +238,10 @@ void sendDownlink(const String& line) {
     Serial.println("# downlink NOT sent: radio not OK");
     return;
   }
-  // If another node is sending right now, wait a little (max 1 s) so the two packets do not collide.
-  // Incoming packets are still read while waiting. After 1 s the reply is sent anyway.
+  // If another node is sending right now, wait a little (max DOWNLINK_BUSY_WAIT_MS) so the two packets do not collide.
+  // Incoming packets are still read while waiting. After that the reply is sent anyway.
   unsigned long waitStart = millis();
-  while (channelBusy() && millis() - waitStart < 1000) {
+  while (channelBusy() && millis() - waitStart < DOWNLINK_BUSY_WAIT_MS) {
     handleRadio();
     delay(10);
   }
@@ -450,7 +454,7 @@ void setup() {
   }
 
   if (radioOk) {
-    Serial.println("# INIT OK (version 0x12, 433 MHz, SF9, 125 kHz, CR 4/5, CRC on)");
+    Serial.printf("# INIT OK (version 0x12, 433 MHz, SF%d, 125 kHz, CR 4/5, CRC on)\n", LORA_SF);
     Serial.println("# BASE ready");   // the bridge looks for this text, so I keep it the same
     readyAnnounced = true;
   }

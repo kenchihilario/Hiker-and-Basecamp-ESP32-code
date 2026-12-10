@@ -1,3 +1,5 @@
+// SF10 PROFILE: about +3 dB range vs SF9. Uplink about 0.6 s on air. Report every 9 to 10 s.
+// All three nodes must use the same LORA_SF. Flash all three.
 #include <Arduino.h>   // basic Arduino stuff
 #include <SPI.h>       // SPI to talk to the radio chip
 #include <LoRa.h>      // LoRa library
@@ -16,7 +18,8 @@
 #define LORA_RST  27
 #define LORA_DIO0 26
 #define LORA_FREQ 433E6  // must match the hiker and the base camp
-#define TX_POWER  2      // BENCH TEST value (lowest the library allows). Use 14 for real range. Does not have to match the others
+#define LORA_SF   10      // spreading factor. MUST be the same on hiker, base and checkpoint. 9 = tested. 10 = about +3 dB range, about 2x airtime.
+#define TX_POWER  17     // 17 dBm = highest normal PA_BOOST level (above 17 turns on the +20 dBm mode). Does not have to match the other nodes
 #define LED_PIN   2      // onboard LED, blinks fast while the radio is down
 
 // This text goes to the dashboard as checkpoint_id. It must be the same as the
@@ -170,7 +173,7 @@ String checkSettings() {
              (unsigned long)frf, (unsigned long)wantFrf);
     return String(msg);
   }
-  if ((mc2 >> 4) != 9) return "spreading factor is not 9";
+  if ((mc2 >> 4) != LORA_SF) return "spreading factor is not " + String(LORA_SF);
   if ((mc1 >> 4) != 7) return "bandwidth is not 125 kHz";
   if (((mc1 >> 1) & 7) != 1) return "coding rate is not 4/5";
   if (!(mc2 & 0x04)) return "CRC is not enabled";
@@ -212,7 +215,7 @@ String startRadio() {
   // Same settings as the hiker. If one is different, they can't hear each other.
   // The RA-02 transmits through the PA_BOOST pin, which is what LoRa.setTxPower() uses by default (2-17 dBm).
   LoRa.setTxPower(TX_POWER);
-  LoRa.setSpreadingFactor(9);
+  LoRa.setSpreadingFactor(LORA_SF);
   LoRa.setSignalBandwidth(125E3);
   LoRa.setCodingRate4(5);
   LoRa.enableCrc();
@@ -483,7 +486,7 @@ void setup() {
   }
 
   if (radioOk) {
-    Serial.println("# INIT OK (version 0x12, 433 MHz, SF9, 125 kHz, CR 4/5, CRC on)");
+    Serial.printf("# INIT OK (version 0x12, 433 MHz, SF%d, 125 kHz, CR 4/5, CRC on)\n", LORA_SF);
     Serial.println("# CHECKPOINT ready (id " CHECKPOINT_ID ")");
     readyAnnounced = true;
   }
