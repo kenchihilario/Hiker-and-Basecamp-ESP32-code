@@ -1,8 +1,10 @@
 // SF9 PROFILE: uplink about 0.3 s on air, relayed uplink about 0.45 s, ACK about 0.15 s. Report every 9 to 10 s.
 // All three nodes must use the same LORA_SF. Flash all three.
 #include <Arduino.h>          // basic Arduino stuff
+#include <math.h>             // isfinite() for numeric GPS fields
 #include <SPI.h>              // SPI to talk to the radio chip
 #include <LoRa.h>             // LoRa library
+#include <stdlib.h>           // strtod() for numeric GPS fields
 
 // ============================================================================
 // PHONE LINK: pick exactly ONE of the two lines below.
@@ -52,6 +54,9 @@ static_assert(TX_POWER <= 17, "TX_POWER above 17 dBm turns on the +20 dBm mode, 
 #define SEND_JITTER_MS 1000     // random extra 0..this many ms added to the gap, so two hikers drift apart
 #define SAME_REPLY_WINDOW_MS 5000   // the same reply heard twice within this time (base + checkpoint) is passed to the phone only once
 #define TX_TIMEOUT_MS 2000     // an uplink takes well under 1 s on air. Longer than this means TX-done was lost
+#define HIKER_REPLY_DEADLINE_MS 4500UL  // Hiker-side wait for a matching downlink after TX-done
+#define BACKOFF_MISSES_REQUIRED 2  // Require 2 consecutive missing radio replies before backing off
+#define BACKOFF_MAX_MS 9000UL  // 0 to 9 s chosen from simulation: it gave the lowest false LINK LOST rate of the ranges tested (0-3, 0-6, 0-9 s). Known risk: after a collision the gap between received uplinks can approach or pass the dashboard's 25 s link-lost threshold. Not verified; Stage 5e was not run. If the dashboard flickers to LINK_LOST on real boards, lower this to 6000 or 3000.
 #define BUSY_WAIT_MAX_MS 300   // if another node is sending, wait up to this long, then send anyway
 
 #if defined(PHONE_LINK_BT)
@@ -77,6 +82,10 @@ int failStreak = 0;
 bool loraTxInProgress = false;
 unsigned long txStartedAt = 0;
 uint16_t activeTxSequence = 0;
+uint16_t pendingReplySeq = 0;
+bool replyPending = false;
+unsigned long replyDeadlineAt = 0;
+uint16_t consecutiveNoReply = 0;
 String activeTxPacket = "";
 #if defined(PHONE_LINK_BT)
 bool lastPhoneClientState = false;
@@ -241,6 +250,14 @@ bool isPrintable(const String& s) {
   return true;
 }
 
+bool isNumericField(const String& value) {
+  if (value.length() == 0) return false;
+  const char* start = value.c_str();
+  char* end = nullptr;
+  double parsed = strtod(start, &end);
+  return end != start && *end == '\0' && isfinite(parsed);
+}
+
 // ---------- phone link (Bluetooth or USB) ----------
 
 #if defined(PHONE_LINK_BT)
@@ -296,8 +313,16 @@ void processPhoneLine(String line) {
   }
 
   if (line.startsWith("GPS,") && countChar(line, ',') == 8 && isPrintable(line)) {
+    String node = getField(line, 1);
+    String lat = getField(line, 2);
+    String lon = getField(line, 3);
+    if (node.length() == 0 || node.indexOf(' ') >= 0 ||
+        !isNumericField(lat) || !isNumericField(lon)) {
+      Serial.println("# phone GPS line rejected: invalid node, latitude, or longitude");
+      return;
+    }
     pendingFix = line;                        // keep the phone line, the U line is built when it is sent
-    lastNode = getField(line, 1);
+    lastNode = node;
     Serial.println("# phone fix queued: " + line);
   } else {
     Serial.println("# phone line ignored (not a valid GPS line): " + line);
@@ -396,6 +421,9 @@ void serviceRadioTx() {
   writeReg(0x12, 0x08);  // clear only TX-done
   LoRa.receive();
   loraTxInProgress = false;
+  pendingReplySeq = activeTxSequence;
+  replyPending = true;
+  replyDeadlineAt = millis() + HIKER_REPLY_DEADLINE_MS;
   Serial.println("# uplink sent: " + activeTxPacket);
   phoneSend("TX," + String((unsigned int)activeTxSequence));
   activeTxPacket = "";
@@ -413,6 +441,10 @@ void handleRadio() {
 
   bool ok = p.startsWith("D,") && countChar(p, ',') == 3 && getField(p, 3).length() > 0 && isPrintable(p);
   if (ok && (lastNode.length() == 0 || getField(p, 1) == lastNode)) {
+    if (replyPending && getField(p, 2) == String((unsigned int)pendingReplySeq)) {
+      replyPending = false;
+      consecutiveNoReply = 0;
+    }
     if (p == lastDown && millis() - lastDownAt < SAME_REPLY_WINDOW_MS) {  // same reply heard twice (base + checkpoint)
       Serial.println("# same downlink heard again, ignored: " + p);
       return;
@@ -554,6 +586,14 @@ void loop() {
   handleSerialInput();   // answer pairing confirmation if requested
 #endif
   serviceRadioTx();      // poll TX-done without blocking phone input or radio receive
+  if (replyPending && (long)(millis() - replyDeadlineAt) >= 0) {
+    replyPending = false;
+    if (consecutiveNoReply < 0xFFFF) consecutiveNoReply++;
+    if (consecutiveNoReply >= BACKOFF_MISSES_REQUIRED) {
+      // An out-of-range hiker backs off on every later miss; average gap grows to about 14 s while out of range.
+      nextGapMs += random(0, BACKOFF_MAX_MS + 1);
+    }
+  }
   handleUplink();        // submit the newest fix when the radio is idle and rate limit allows
   handleRadio();         // any downlink while the radio is listening?
   heartbeat();           // check radio when no packet is transmitting
